@@ -38,6 +38,7 @@ enum {
 	SERVICE_PORT,
 	SERVICE_TXT,
 	SERVICE_HOSTNAME,
+	SERVICE_SUBTYPES,
 	__SERVICE_MAX,
 };
 
@@ -47,6 +48,7 @@ static const struct blobmsg_policy service_policy[__SERVICE_MAX] = {
 	[SERVICE_PORT] = { .name = "port", .type = BLOBMSG_TYPE_INT32 },
 	[SERVICE_TXT] = { .name = "txt", .type = BLOBMSG_TYPE_ARRAY },
 	[SERVICE_HOSTNAME] = { .name = "hostname", .type = BLOBMSG_TYPE_STRING },
+	[SERVICE_SUBTYPES] = { .name = "subtypes", .type = BLOBMSG_TYPE_ARRAY },
 };
 
 static void
@@ -117,8 +119,31 @@ service_timeout(struct service *s)
 	return t;
 }
 
+static bool
+match_subtype(const char *subtypes, const char *query)
+{
+	const char *p;
+	size_t query_len;
+
+	if (!subtypes || !query)
+		return false;
+
+	query_len = strlen(query);
+	p = subtypes;
+	while (p && *p) {
+		const char *next = strchr(p, ',');
+		size_t len = next ? (size_t)(next - p) : strlen(p);
+
+		if (len && query_len == len && !strncmp(p, query, len))
+			return true;
+
+		p = next ? next + 1 : NULL;
+	}
+	return false;
+}
+
 static void
-service_reply_single(struct interface *iface, struct sockaddr *to, struct service *s, int ttl, int force)
+service_reply_single(struct interface *iface, struct sockaddr *to, struct service *s, int ttl, int force, const char *query_domain)
 {
 	const char *host = service_instance_name(s);
 	char *service = strstr(host, "._");
@@ -132,7 +157,7 @@ service_reply_single(struct interface *iface, struct sockaddr *to, struct servic
 	s->t = t;
 
 	dns_packet_init();
-	service_add_ptr(service, service_instance_name(s), ttl);
+	service_add_ptr(query_domain ? query_domain : service, service_instance_name(s), ttl);
 	service_add_srv(host, s, ttl);
 	if (s->txt && s->txt_len)
 		dns_packet_answer(host, TYPE_TXT, (uint8_t *) s->txt, s->txt_len, ttl);
@@ -147,9 +172,10 @@ service_reply(struct interface *iface, struct sockaddr *to, const char *instance
 	vlist_for_each_element(&announced_services, s, node) {
 		if (instance && strcmp(s->instance, instance))
 			continue;
-		if (service_domain && strcmp(s->service, service_domain))
+		if (service_domain && strcmp(s->service, service_domain) &&
+		    !match_subtype(s->subtypes, service_domain))
 			continue;
-		service_reply_single(iface, to, s, ttl, force);
+		service_reply_single(iface, to, s, ttl, force, service_domain);
 	}
 }
 
@@ -164,6 +190,23 @@ service_announce_services(struct interface *iface, struct sockaddr *to, int ttl)
 		s->t = 0;
 		if (ttl) {
 			service_add_ptr(C_DNS_SD, s->service, ttl);
+			if (s->subtypes) {
+				const char *p = s->subtypes;
+
+				while (p && *p) {
+					const char *next = strchr(p, ',');
+					size_t len = next ? (size_t)(next - p) : strlen(p);
+					char buf[256];
+
+					if (len && len < sizeof(buf)) {
+						memcpy(buf, p, len);
+						buf[len] = '\0';
+						service_add_ptr(C_DNS_SD, buf, ttl);
+					}
+					p = next ? next + 1 : NULL;
+				}
+			}
+
 			count++;
 		}
 	}
@@ -183,7 +226,7 @@ service_update(struct vlist_tree *tree, struct vlist_node *node_new,
 		if (service_init_announce)
 			vlist_for_each_element(&interfaces, iface, node) {
 				s->t = 0;
-				service_reply_single(iface, NULL, s, announce_ttl, 1);
+				service_reply_single(iface, NULL, s, announce_ttl, 1, NULL);
 			}
 		return;
 	}
@@ -191,7 +234,7 @@ service_update(struct vlist_tree *tree, struct vlist_node *node_new,
 	s = container_of(node_old, struct service, node);
 	if (!node_new && service_init_announce)
 		vlist_for_each_element(&interfaces, iface, node)
-			service_reply_single(iface, NULL, s, 0, 1);
+			service_reply_single(iface, NULL, s, 0, 1, NULL);
 	free(s);
 }
 
@@ -236,12 +279,12 @@ service_load_hostname(struct blob_attr *b)
 static void
 service_load_blob(struct blob_attr *b)
 {
-	struct blob_attr *txt, *_tb[__SERVICE_MAX];
+	struct blob_attr *txt, *sub, *_tb[__SERVICE_MAX];
 	struct service *s;
-	char *d_instance, *d_hostname, *d_service, *d_id;
+	char *d_instance, *d_hostname, *d_service, *d_id, *d_subtypes;
 	uint8_t *d_txt;
-	int rem2;
-	int txt_len = 0;
+	int rem2, rem3;
+	int txt_len = 0, subtypes_len = 0;
 	unsigned int n;
 
 	blobmsg_parse(service_policy, ARRAY_SIZE(service_policy),
@@ -257,13 +300,18 @@ service_load_blob(struct blob_attr *b)
 		blobmsg_for_each_attr(txt, _tb[SERVICE_TXT], rem2)
 			txt_len += 1 + strlen(blobmsg_get_string(txt));
 
+	if (_tb[SERVICE_SUBTYPES])
+		blobmsg_for_each_attr(sub, _tb[SERVICE_SUBTYPES], rem3)
+			subtypes_len += strlen(blobmsg_get_string(sub)) + 1;
+
 	n = strlen(blobmsg_name(b));
 	s = calloc_a(sizeof(*s),
 		&d_id, n + 1,
 		&d_hostname, _tb[SERVICE_HOSTNAME] ? strlen(blobmsg_get_string(_tb[SERVICE_HOSTNAME])) + 1 : 0,
 		&d_instance, _tb[SERVICE_INSTANCE] ? strlen(blobmsg_get_string(_tb[SERVICE_INSTANCE])) + 1 : 0,
 		&d_service, strlen(blobmsg_get_string(_tb[SERVICE_SERVICE])) + 1,
-		&d_txt, txt_len);
+		&d_txt, txt_len,
+		&d_subtypes, subtypes_len);
 	if (!s)
 		return;
 
@@ -282,6 +330,7 @@ service_load_blob(struct blob_attr *b)
 	s->t = 0;
 	s->txt_len = txt_len;
 	s->txt = d_txt;
+	s->subtypes = subtypes_len ? d_subtypes : NULL;
 
 	if (_tb[SERVICE_TXT])
 		blobmsg_for_each_attr(txt, _tb[SERVICE_TXT], rem2) {
@@ -295,6 +344,23 @@ service_load_blob(struct blob_attr *b)
 			memcpy(d_txt, blobmsg_get_string(txt), len);
 			d_txt += len;
 		}
+
+	if (_tb[SERVICE_SUBTYPES] && subtypes_len) {
+		char *p = d_subtypes;
+
+		blobmsg_for_each_attr(sub, _tb[SERVICE_SUBTYPES], rem3) {
+			int len = strlen(blobmsg_get_string(sub));
+
+			if (!len)
+				continue;
+			memcpy(p, blobmsg_get_string(sub), len);
+			p += len;
+			*p++ = ',';
+		}
+		if (p > d_subtypes)
+			p--;
+		*p = '\0';
+	}
 
 	vlist_add(&announced_services, &s->node, s->id);
 }

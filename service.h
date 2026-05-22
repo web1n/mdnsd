@@ -30,6 +30,7 @@ struct service {
 	int txt_len;
 	int port;
 	int active;
+	char *subtypes;
 };
 
 struct hostname {
